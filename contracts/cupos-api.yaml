@@ -1,0 +1,385 @@
+openapi: 3.0.3
+info:
+  title: Cupos limitados
+  version: 1.0.0
+  description: |
+    API de promociones con N cupos. **Este archivo es el contrato y la fuente de verdad (contract-first):**
+
+    - Los tipos TypeScript de la capa HTTP se generan desde aquí (`npm run contract:generate`).
+    - Cada petición se valida contra este contrato antes de llegar a un controlador.
+    - En las pruebas de integración también se valida cada respuesta.
+    - La documentación de `/docs` se sirve desde este mismo archivo.
+
+    Flujo: crear promoción → reclamar (respuesta inmediata `PENDING` o `WAITING`) →
+    seguir el reclamo hasta `CONFIRMED` o `FAILED` → ver el reporte.
+servers:
+  - url: http://localhost:3000
+    description: Local (docker compose up)
+tags:
+  - name: promotions
+    description: Promociones con cupos y vigencia
+  - name: claims
+    description: Reclamos de cupos
+  - name: health
+    description: Estado del servicio
+
+paths:
+  /promotions:
+    post:
+      tags: [promotions]
+      operationId: createPromotion
+      summary: Crear una promoción con N cupos y ventana de vigencia
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreatePromotionRequest' }
+            examples:
+              navidad:
+                summary: 500 cupos, empieza ya
+                value: { name: Navidad 2026, totalSlots: 500, endsAt: '2026-12-24T17:00:00Z' }
+              programada:
+                summary: Con inicio programado
+                value: { name: Año nuevo, totalSlots: 100, startsAt: '2026-12-31T23:00:00Z', endsAt: '2027-01-01T02:00:00Z' }
+      responses:
+        '201':
+          description: Promoción creada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Promotion' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /promotions/{promotionId}:
+    parameters:
+      - $ref: '#/components/parameters/PromotionId'
+    get:
+      tags: [promotions]
+      operationId: getPromotion
+      summary: Ver una promoción
+      responses:
+        '200':
+          description: La promoción
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Promotion' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /promotions/{promotionId}/report:
+    parameters:
+      - $ref: '#/components/parameters/PromotionId'
+    get:
+      tags: [promotions]
+      operationId: getPromotionReport
+      summary: Reporte de la promoción
+      description: Confirmados, pendientes (incluidos los reasignados tras una cuarentena), en espera, fallidos y cupos en cuarentena.
+      responses:
+        '200':
+          description: Reporte
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PromotionReport' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /promotions/{promotionId}/claims:
+    parameters:
+      - $ref: '#/components/parameters/PromotionId'
+    post:
+      tags: [claims]
+      operationId: createClaim
+      summary: Reclamar un cupo
+      description: |
+        Responde al instante con el id y el estado: `PENDING` si obtuvo cupo, `WAITING` si quedó en lista de espera.
+        La confirmación con el proveedor ocurre en segundo plano.
+        Es idempotente: si la persona ya tenía un reclamo en la promoción, se devuelve ese reclamo con 200
+        (también si está `FAILED`: un fallo es definitivo).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateClaimRequest' }
+            example: { userId: u-1029 }
+      responses:
+        '201':
+          description: Reclamo creado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Claim' }
+              examples:
+                conCupo:
+                  summary: Obtuvo cupo
+                  value:
+                    id: 0f8c2a6e-3b7d-4f1e-a2c9-7d5e6f8a9b0c
+                    promotionId: 6b1f9a3e-6c2d-4a8e-9f0a-2a1b3c4d5e6f
+                    userId: u-1029
+                    status: PENDING
+                    reassigned: false
+                    failureReason: null
+                    waitlistPosition: null
+                    createdAt: '2026-12-24T15:00:01.123Z'
+                    updatedAt: '2026-12-24T15:00:01.123Z'
+                enEspera:
+                  summary: Sin cupos libres
+                  value:
+                    id: 9a7b6c5d-4e3f-4a1b-8c9d-0e1f2a3b4c5d
+                    promotionId: 6b1f9a3e-6c2d-4a8e-9f0a-2a1b3c4d5e6f
+                    userId: u-2048
+                    status: WAITING
+                    reassigned: false
+                    failureReason: null
+                    waitlistPosition: 12
+                    createdAt: '2026-12-24T15:00:02.456Z'
+                    updatedAt: '2026-12-24T15:00:02.456Z'
+        '200':
+          description: La persona ya tenía un reclamo en esta promoción (idempotente)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Claim' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: La promoción todavía no empieza o ya terminó
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: PROMOTION_ENDED, message: La promoción ya terminó y no acepta reclamos }
+
+  /claims/{claimId}:
+    parameters:
+      - $ref: '#/components/parameters/ClaimId'
+    get:
+      tags: [claims]
+      operationId: getClaim
+      summary: Consultar el estado de un reclamo
+      responses:
+        '200':
+          description: El reclamo
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Claim' }
+              example:
+                id: 0f8c2a6e-3b7d-4f1e-a2c9-7d5e6f8a9b0c
+                promotionId: 6b1f9a3e-6c2d-4a8e-9f0a-2a1b3c4d5e6f
+                userId: u-1029
+                status: FAILED
+                reassigned: false
+                failureReason: REJECTED_BY_PROVIDER
+                waitlistPosition: null
+                createdAt: '2026-12-24T15:00:01.123Z'
+                updatedAt: '2026-12-24T15:00:06.789Z'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /claims/{claimId}/events:
+    parameters:
+      - $ref: '#/components/parameters/ClaimId'
+    get:
+      tags: [claims]
+      operationId: streamClaimEvents
+      summary: Seguir el estado de un reclamo en vivo (Server-Sent Events)
+      description: |
+        Emite un evento `data: <Claim en JSON>` cada vez que cambia el estado o la posición en la espera.
+        Se cierra al llegar a `CONFIRMED` o `FAILED`.
+      responses:
+        '200':
+          description: Flujo de eventos; cada `data` es un `Claim`
+          content:
+            text/event-stream:
+              schema: { type: string }
+              example: "data: {\"id\":\"0f8c2a6e-3b7d-4f1e-a2c9-7d5e6f8a9b0c\",\"status\":\"PENDING\"}\n\n"
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /health:
+    get:
+      tags: [health]
+      operationId: getHealth
+      summary: Estado de la app y de la base de datos
+      responses:
+        '200':
+          description: Servicio sano
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+              example: { status: ok, role: worker, providerCircuit: CLOSED }
+        '503':
+          description: La base de datos no responde
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: DATABASE_UNAVAILABLE, message: La base de datos no responde }
+
+components:
+  parameters:
+    PromotionId:
+      name: promotionId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+      example: 6b1f9a3e-6c2d-4a8e-9f0a-2a1b3c4d5e6f
+    ClaimId:
+      name: claimId
+      in: path
+      required: true
+      description: Id del reclamo. También es el `claim_ref` que se envía al proveedor.
+      schema: { type: string, format: uuid }
+      example: 0f8c2a6e-3b7d-4f1e-a2c9-7d5e6f8a9b0c
+
+  responses:
+    BadRequest:
+      description: La petición no cumple el contrato
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: VALIDATION_ERROR
+            message: La petición no cumple el contrato
+            details: [{ path: /body/totalSlots, message: must be >= 1 }]
+    NotFound:
+      description: No existe el recurso
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: PROMOTION_NOT_FOUND, message: No existe la promoción 6b1f9a3e-6c2d-4a8e-9f0a-2a1b3c4d5e6f }
+
+  schemas:
+    CreatePromotionRequest:
+      type: object
+      additionalProperties: false
+      required: [name, totalSlots, endsAt]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120, example: Navidad 2026 }
+        totalSlots: { type: integer, minimum: 1, maximum: 100000, description: Cantidad de cupos (N), example: 500 }
+        startsAt:
+          type: string
+          format: date-time
+          description: Inicio de la vigencia. Si no se envía, la promoción empieza de inmediato.
+          example: '2026-12-24T15:00:00Z'
+        endsAt:
+          type: string
+          format: date-time
+          description: Fin de la vigencia. Debe ser posterior al inicio.
+          example: '2026-12-24T17:00:00Z'
+
+    Promotion:
+      type: object
+      additionalProperties: false
+      required: [id, name, totalSlots, startsAt, endsAt, active]
+      properties:
+        id: { type: string, format: uuid, example: 6b1f9a3e-6c2d-4a8e-9f0a-2a1b3c4d5e6f }
+        name: { type: string, example: Navidad 2026 }
+        totalSlots: { type: integer, example: 500 }
+        startsAt: { type: string, format: date-time, example: '2026-12-24T15:00:00.000Z' }
+        endsAt: { type: string, format: date-time, example: '2026-12-24T17:00:00.000Z' }
+        active: { type: boolean, description: true si ahora acepta reclamos, example: true }
+
+    CreateClaimRequest:
+      type: object
+      additionalProperties: false
+      required: [userId]
+      properties:
+        userId:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Identificador de la persona (no hay autenticación)
+          example: u-1029
+
+    ClaimStatus:
+      type: string
+      enum: [PENDING, CONFIRMED, WAITING, FAILED]
+      description: |
+        - `PENDING`: tiene un cupo reservado y espera la respuesta del proveedor.
+        - `WAITING`: no había cupo libre; está en la lista de espera.
+        - `CONFIRMED` y `FAILED`: estados finales.
+
+    FailureReason:
+      type: string
+      nullable: true
+      enum: [REJECTED_BY_PROVIDER, PROMOTION_EXPIRED, null]
+      description: Solo cuando el estado es FAILED.
+
+    Claim:
+      type: object
+      additionalProperties: false
+      required: [id, promotionId, userId, status, reassigned, failureReason, waitlistPosition, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid, description: También es el claim_ref enviado al proveedor }
+        promotionId: { type: string, format: uuid }
+        userId: { type: string, example: u-1029 }
+        status: { $ref: '#/components/schemas/ClaimStatus' }
+        reassigned: { type: boolean, description: true si el cupo le llegó desde la lista de espera tras una cuarentena }
+        failureReason: { $ref: '#/components/schemas/FailureReason' }
+        waitlistPosition:
+          type: integer
+          nullable: true
+          minimum: 1
+          description: Posición en la lista de espera (solo si está WAITING)
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    ClaimCounts:
+      type: object
+      additionalProperties: false
+      required: [confirmed, pending, pendingReassigned, waiting, failed, failedRejectedByProvider, failedPromotionExpired]
+      properties:
+        confirmed: { type: integer, example: 480 }
+        pending: { type: integer, description: Incluye los reasignados tras una cuarentena, example: 15 }
+        pendingReassigned: { type: integer, description: Pendientes que recibieron un cupo desde la lista de espera, example: 3 }
+        waiting: { type: integer, example: 1200 }
+        failed: { type: integer, example: 7 }
+        failedRejectedByProvider: { type: integer, example: 7 }
+        failedPromotionExpired: { type: integer, example: 0 }
+
+    SlotCounts:
+      type: object
+      additionalProperties: false
+      required: [total, free, held, confirmed, quarantine]
+      properties:
+        total: { type: integer, example: 500 }
+        free: { type: integer, example: 0 }
+        held: { type: integer, description: Reservados por reclamos pendientes, example: 15 }
+        confirmed: { type: integer, example: 480 }
+        quarantine: { type: integer, example: 5 }
+
+    PromotionReport:
+      type: object
+      additionalProperties: false
+      required: [promotion, claims, slots]
+      properties:
+        promotion: { $ref: '#/components/schemas/Promotion' }
+        claims: { $ref: '#/components/schemas/ClaimCounts' }
+        slots: { $ref: '#/components/schemas/SlotCounts' }
+
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status, role]
+      properties:
+        status: { type: string, enum: [ok] }
+        role: { type: string, enum: [all, api, worker] }
+        providerCircuit:
+          type: string
+          enum: [CLOSED, OPEN, HALF_OPEN, ISOLATED]
+          description: Estado del circuit breaker hacia el proveedor (solo en instancias que ejecutan el worker)
+
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          description: Código estable del error
+          example: VALIDATION_ERROR
+        message: { type: string }
+        details:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [path, message]
+            properties:
+              path: { type: string, example: /body/totalSlots }
+              message: { type: string, example: must be >= 1 }
