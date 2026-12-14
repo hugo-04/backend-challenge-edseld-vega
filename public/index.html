@@ -59,13 +59,8 @@
 
   <fieldset>
     <legend>2. Reclamar</legend>
-    <div class="row">
-      <div>
-        <label for="user">user_id del cliente</label>
-        <input id="user" maxlength="100" />
-      </div>
-      <button id="generate">Generar ID</button>
-    </div>
+    <label for="user">user_id del cliente (cambia solo en cada reclamo)</label>
+    <input id="user" maxlength="100" />
     <button id="claim">Reclamar cupo</button>
     <div id="state" class="status"></div>
     <div id="detail"></div>
@@ -94,8 +89,8 @@
     let source, currentId, endsAt;
 
     const newUserId = () => 'u-' + Math.random().toString(36).slice(2, 8);
-    $('user').value = newUserId();
-    $('generate').onclick = () => { $('user').value = newUserId(); };
+    const changeUser = () => { $('user').value = newUserId(); };
+    changeUser();
 
     async function api(path, body) {
       try {
@@ -135,6 +130,7 @@
       $('create').disabled = false;
       if (!r.ok) return showError(r.body);
       reset();
+      changeUser();
       $('promo').value = r.body.id;
       $('detail').textContent = 'Promoción creada. Ya puedes reclamar.';
       refreshReport();
@@ -144,9 +140,10 @@
       const promo = $('promo').value.trim();
       const userId = $('user').value.trim();
       if (!promo) return showError({ error: 'FALTA_PROMOCIÓN', message: 'Primero crea una promoción o pega su id' });
-      if (!userId) return showError({ error: 'FALTA_USER_ID', message: 'Pulsa «Generar ID» o escribe uno' });
+      const id = userId || newUserId();
+      changeUser(); // el siguiente clic ya es otro cliente
 
-      const r = await api(`/promotions/${encodeURIComponent(promo)}/claims`, { userId });
+      const r = await api(`/promotions/${encodeURIComponent(promo)}/claims`, { userId: id });
       if (!r.ok) return showError(r.body);
       currentId = r.body.id;
       update(r.body);
@@ -198,7 +195,7 @@
         CONFIRMED: '¡Listo! Tu cupo está confirmado.',
         FAILED: (c.failureReason === 'PROMOTION_EXPIRED' ? 'La promoción terminó mientras esperabas.' : 'El proveedor rechazó tu cupo. Es definitivo para este user_id: genera otro para volver a probar.'),
       };
-      $('detail').textContent = texts[c.status] + (c.reassigned ? ' (Te llegó desde la lista de espera.)' : '');
+      $('detail').textContent = `${c.userId}: ${texts[c.status]}` + (c.reassigned ? ' (Te llegó desde la lista de espera.)' : '');
     }
 
     async function refreshReport() {
