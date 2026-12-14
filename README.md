@@ -20,7 +20,7 @@ Requisitos: Docker 24 o superior.
 # 1. Una sola vez: cargar la imagen del proveedor (ver PROVIDER_README.md del sandbox)
 docker load -i provider-image.tar
 
-# 2. Levantar todo (proveedor, Postgres, API y worker)
+# 2. Levantar todo (proveedor, Postgres y backend)
 docker compose up --build
 ```
 
@@ -113,24 +113,26 @@ La idea central es **separar reservar de confirmar**:
 
 - **Reservar** es local, rápido y atómico. Lo decide Postgres en una transacción de milisegundos.
   Aquí se garantiza que nunca haya más de N cupos ocupados.
-- **Confirmar** es lento y externo. Lo hace un worker en segundo plano. El usuario nunca espera al proveedor.
+- **Confirmar** es lento y externo. Lo hace una tarea en segundo plano. El usuario nunca espera al proveedor.
 
 ```
-                 ┌──────────────┐  POST /claims (ms)   ┌────────────────────────────┐
- usuario ───────▶│     api      │─────────────────────▶│          Postgres          │
-         ◀───────│ (NestJS)     │  PENDING / WAITING   │ promotions · slots · claims│
-                 └──────────────┘                      └─────────────▲──────────────┘
-                                                                     │ FOR UPDATE SKIP LOCKED
-                 ┌──────────────────────────────────────────────────┴───────┐
-                 │ worker (NestJS, APP_ROLE=worker)                          │
-                 │  · ConfirmationDispatcherJob: toma PENDING y confirma     │──▶ proveedor :9000
-                 │    (cockatiel: bulkhead + circuit breaker + timeout)      │    (2 a 8 s, falla)
-                 │  · SlotMaintenanceJob: vigencia, fin de cuarentena, FIFO  │
-                 └───────────────────────────────────────────────────────────┘
+                 ┌────────────────────────────┐        ┌────────────────────────────┐
+ usuario ───────▶│ backend (NestJS)           │───────▶│          Postgres          │
+         ◀───────│  · API: reclamar (ms)      │        │ promotions · slots · claims│
+                 │  · Tareas en segundo plano │◀───────│                            │
+                 └──────────────┬─────────────┘        └────────────────────────────┘
+                                │ ConfirmationDispatcherJob (cockatiel: bulkhead + breaker + timeout)
+                                ▼
+                          proveedor :9000 (2 a 8 s, falla)
 ```
 
-API y worker son la **misma imagen** con distinto `APP_ROLE`. Así la API no se ve afectada por las llamadas
-lentas al proveedor y el worker se puede escalar aparte (`docker compose up --scale worker=3`).
+En `docker compose` corre **un solo proceso** (`APP_ROLE=all`): atiende la API y ejecuta las dos tareas,
+`ConfirmationDispatcherJob` (confirma los `PENDING`) y `SlotMaintenanceJob` (vigencia, fin de cuarentena y FIFO).
+La respuesta al usuario no espera al proveedor, porque las llamadas son asíncronas y ocurren fuera de la petición.
+
+Con la carga del enunciado basta un proceso y es menos que operar. Lo que se cede es aislamiento: si el proceso cae,
+se detienen a la vez la API y las confirmaciones (al volver se retoman desde Postgres). Si hiciera falta separarlos,
+la misma imagen se puede levantar dos veces con `APP_ROLE=api` y `APP_ROLE=worker`, sin cambiar código.
 
 ### Capas (hexagonal)
 
@@ -266,7 +268,7 @@ POST /claims ──▶ ¿hay cupo FREE? ── sí ──▶ PENDING ──(prov
 - **Timeout** (`PROVIDER_TIMEOUT_MS`, 15 s), mayor que los 8 s del peor caso documentado. Corta con `AbortSignal`.
 - **Circuit breaker:** tras `CB_FAILURE_THRESHOLD` fallas seguidas (503, 5xx, red o timeout) deja de llamar durante
   `CB_HALF_OPEN_AFTER_MS` y luego prueba con una sola llamada. Mientras está abierto la capacidad es 0: los reclamos
-  siguen `PENDING` en la base, sin gastar intentos. Su estado se ve en el `/health` del worker.
+  siguen `PENDING` en la base, sin gastar intentos. Su estado se ve en `/health`.
 - **Reintentos persistentes con backoff exponencial y jitter** (`RETRY_BASE_MS`, `RETRY_MAX_MS`), siempre con el
   **mismo `claim_ref`** (el id del reclamo). El proveedor responde 409 con el estado guardado si ya lo tenía, así que
   reintentar nunca confirma dos veces. El próximo intento se guarda en la base (`next_attempt_at`), no en memoria,
@@ -280,7 +282,7 @@ que su documentación no menciona:
 
 | Observado | Cómo se maneja |
 |---|---|
-| **429 `too many requests`** por encima de ~20 llamadas simultáneas (en total, no por cliente). En una ráfaga de 40, 20 recibieron 429. | Se reintenta con backoff (`THROTTLED`) y no abre el breaker. `PROVIDER_MAX_CONCURRENCY=20` por defecto; con varios workers hay que repartirlo (20/N). |
+| **429 `too many requests`** por encima de ~20 llamadas simultáneas (en total, no por cliente). En una ráfaga de 40, 20 recibieron 429. | Se reintenta con backoff (`THROTTLED`) y no abre el breaker. `PROVIDER_MAX_CONCURRENCY=20` por defecto; con varios procesos que confirmen hay que repartirlo (20/N). |
 | **503 en el 5–7 % de las llamadas.** Se verificó con `GET` que no quedan registradas. | Reintento seguro con el mismo `claim_ref`. Cuenta como falla para el breaker. |
 | **1–2 % de las llamadas no responden en más de 40 s**, pero el proveedor sí registra el resultado (un `GET` posterior lo muestra). | El timeout corta a los 15 s y el reintento recibe 409 con el estado guardado. |
 | **`200` con `status: REJECTED`** (el contrato dice que 200 es siempre CONFIRMED). | Manda el estado del cuerpo: se trata como rechazo. Hay un test que lo fija. |
@@ -294,7 +296,7 @@ El `SlotMaintenanceJob` ejecuta `RunSlotMaintenanceUseCase` cada `SCHEDULER_INTE
 - Libera los cupos cuya cuarentena terminó: si la promoción sigue vigente, el cupo va al primero en espera por
   orden de llegada (sin que vuelva a reclamar); si no hay nadie, queda `FREE`. Tras la vigencia ya no se reasigna.
 - Red de seguridad: si por una carrera queda un cupo libre mientras alguien espera, se lo asigna.
-- Usa `pg_try_advisory_xact_lock` para que, con varios workers, solo uno mueva cupos a la vez.
+- Usa `pg_try_advisory_xact_lock` para que, con varios procesos, solo uno mueva cupos a la vez.
 
 Los pendientes se siguen confirmando después de la vigencia, como pide el enunciado.
 
@@ -306,10 +308,11 @@ formal):
 
 | Prueba | Resultado |
 |---|---|
-| Pico del enunciado: `scripts/load-test.mjs` a **300 req/s durante 2 min** (36 000 reclamos, 500 cupos), desde un contenedor de la misma red | 36 000 respuestas 201, ningún error. **p50 = 5 ms, p95 = 6 ms, p99 = 7 ms, máximo = 53 ms** |
-| Cupos al terminar la carga | 96 retenidos + 311 confirmados + 93 en cuarentena = **500 exactos**; 35 500 en espera |
-| Reinicio de Postgres, API y worker con 460 reclamos a medio confirmar | Se retomaron todos: 383 confirmados + 117 rechazados = 500. Ningún cupo de más, 0 cupos o personas duplicados |
-| Conciliación con el proveedor (`GET /v1/confirmations/{claim_ref}` de 500 reclamos) | Coinciden los 500: 388 `CONFIRMED` ↔ `CONFIRMED`, 112 `FAILED` ↔ `REJECTED` |
+| Pico del enunciado: `scripts/load-test.mjs` a **300 req/s durante 2 min** (36 000 reclamos, 500 cupos), desde un contenedor de la misma red | 36 000 respuestas 201, ningún error. **p50 = 5 ms, p95 = 7 ms, p99 = 8 ms, máximo = 19 ms** |
+| Cupos al terminar la carga | 122 retenidos + 286 confirmados + 92 en cuarentena = **500 exactos**; 35 500 en espera |
+| Corte de red con el proveedor durante unos 35 s, con confirmaciones en curso (100 cupos, 400 personas) | La API siguió respondiendo; al volver se confirmó lo pendiente. 100 cupos ocupados, 0 personas duplicadas |
+| Caída brusca (`kill`) de Postgres y backend mientras entran 400 reclamos (100 cupos) | Al reintentar, quien ya tenía reclamo recibe el mismo. 100 cupos ocupados, 0 personas duplicadas |
+| Conciliación con el proveedor (`GET /v1/confirmations/{claim_ref}`) tras las dos fallas | Coinciden los 200 reclamos resueltos (`CONFIRMED` ↔ `CONFIRMED`, `FAILED` ↔ `REJECTED`) |
 | Cuarentena con `QUARANTINE_SECONDS=20` (15 cupos, 30 personas) | 4 rechazos → cuarentena → los cupos pasaron a las personas 16 a 19 (las primeras en espera) → 15 confirmados = N |
 
 ## Decisiones y qué descarté
@@ -324,6 +327,8 @@ formal):
 | Circuit breaker escrito a mano | Descartada | Menos código propio que mantener; la librería ya cubre los casos borde (half-open, aislamiento manual). |
 | Retry de cockatiel | Descartada | Reintenta en memoria: un reinicio perdería los reintentos. Se guardan en la base y se usa solo su generador de backoff. |
 | Arquitectura hexagonal con capas por carpeta | **Elegida** | Separa la regla de negocio de la tecnología; con 4 personas, cada uno sabe dónde va cada cosa y qué puede importar. |
+| **Un solo proceso** para la API y las tareas en segundo plano | **Elegida** | El trabajo en segundo plano es casi todo espera de red, así que no frena a la API (ver las mediciones). Menos memoria y un servicio menos que operar. |
+| API y worker en procesos separados | Descartada por ahora | Aísla fallas y permite escalar la API sin sumar llamadas al proveedor, pero no hace falta con esta carga. Se activa con `APP_ROLE`. |
 | Postgres + Redis/BullMQ | Descartada | Trae reintentos y jobs con retraso, pero agrega escritura doble (guardar en Postgres y encolar en Redis): si el proceso cae entre ambas, el reclamo queda sin job y hace falta reconciliar. |
 | Postgres + Kafka (outbox) | Descartada | Necesita outbox para no tener escritura doble, no tiene mensajes con retraso para la cuarentena y es sobreingeniería para un pico de 2 minutos. |
 | Contador en Redis (`DECR`) | Descartada | Rápido, pero si Redis se reinicia sin persistencia se pierde el contador y se puede asignar de más. |
@@ -358,16 +363,16 @@ funciona sin ningún `.env`; si copias `.env.example` a `.env`, compose toma de 
 
 | Variable | Defecto | Descripción |
 |---|---|---|
-| `QUARANTINE_SECONDS` | `600` | **Duración de la cuarentena** (10 min). Para cambiarla: `QUARANTINE_SECONDS=60 docker compose up` o edita el valor en el servicio `worker` de `docker-compose.yml`. |
-| `APP_ROLE` | `all` | `api` (solo HTTP), `worker` (jobs + `/health`) o `all` (ambos, útil en local) |
+| `QUARANTINE_SECONDS` | `600` | **Duración de la cuarentena** (10 min). Para cambiarla: `QUARANTINE_SECONDS=60 docker compose up` o edita el valor en el servicio `api` de `docker-compose.yml`. |
+| `APP_ROLE` | `all` | `all` (API y tareas en un proceso, como en compose), `api` (solo HTTP) o `worker` (tareas + `/health`) |
 | `PORT` | `3000` | Puerto HTTP |
 | `DATABASE_URL` | `postgres://cupos:cupos@localhost:5432/cupos` | Conexión a Postgres |
 | `DB_POOL_SIZE` | `20` | Conexiones máximas del pool |
-| `RUN_MIGRATIONS` | `true` | Ejecutar migraciones al arrancar (en compose solo la API) |
+| `RUN_MIGRATIONS` | `true` | Ejecutar migraciones al arrancar (activado en compose) |
 | `OPENAPI_VALIDATE_RESPONSES` | `false` | Validar también las respuestas contra el contrato (activado en las pruebas de integración) |
 | `PROVIDER_URL` | `http://localhost:9000` | URL del proveedor |
 | `PROVIDER_TIMEOUT_MS` | `15000` | Timeout por llamada al proveedor |
-| `PROVIDER_MAX_CONCURRENCY` | `20` | Bulkhead: llamadas simultáneas máximas por instancia de worker. El proveedor limita ~20 en total |
+| `PROVIDER_MAX_CONCURRENCY` | `20` | Bulkhead: llamadas simultáneas máximas por proceso que confirma. El proveedor limita ~20 en total |
 | `CB_FAILURE_THRESHOLD` | `5` | Fallas seguidas que abren el circuit breaker |
 | `CB_HALF_OPEN_AFTER_MS` | `30000` | Tiempo con el breaker abierto antes de la llamada de prueba |
 | `RETRY_BASE_MS` / `RETRY_MAX_MS` | `1000` / `60000` | Backoff exponencial de reintentos |
@@ -419,7 +424,7 @@ src/
   infrastructure/       Postgres (TypeORM + SQL nativo, mapper), cliente del proveedor + cockatiel, configuración
   presentation/
     http/               contrato generado, validación OpenAPI, controladores, mappers, filtros
-    jobs/               worker de confirmaciones y mantenimiento de cupos
+    jobs/               tareas en segundo plano: confirmaciones y mantenimiento de cupos
   shared/               utilidades sin dominio (sleep)
 public/                 frontend mínimo (SSE)
 scripts/                generación y chequeo del contrato, prueba de carga
@@ -430,7 +435,7 @@ test/                   unit (por capa) e integration
 
 - Métricas (Prometheus) de latencia, tamaño de la cola y estado del breaker. Hoy hay logs y `/health`.
 - Pipeline de CI con `npm run contract:check`, pruebas y `docker compose up` + pruebas e2e contra el proveedor real.
-- Coordinar la concurrencia hacia el proveedor entre varios workers (hoy el límite es por instancia).
+- Coordinar la concurrencia hacia el proveedor entre varios procesos (hoy el límite es por proceso).
 - Limpieza o archivado de promociones antiguas.
 - Si se necesitara más de un pico de miles de req/s por promoción, repartir la reserva por particiones de cupos.
 
