@@ -9,10 +9,15 @@
     h1 { font-size: 1.4rem; }
     fieldset { border: 1px solid #d0d7de; border-radius: 8px; margin-bottom: 1rem; }
     label { display: block; margin: .5rem 0 .2rem; font-size: .9rem; }
-    input { width: 100%; padding: .5rem; box-sizing: border-box; }
+    input, select { width: 100%; padding: .5rem; box-sizing: border-box; }
     button { margin-top: .8rem; padding: .5rem 1rem; cursor: pointer; }
+    .row { display: flex; gap: .5rem; align-items: flex-end; }
+    .row > div { flex: 1; min-width: 0; }
+    .row button { white-space: nowrap; }
     .status { font-size: 1.6rem; font-weight: 600; margin: .5rem 0; }
     .PENDING { color: #b7791f; } .WAITING { color: #2b6cb0; } .CONFIRMED { color: #2f855a; } .FAILED { color: #c53030; } .ERROR { color: #6b7280; }
+    table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+    th, td { text-align: left; padding: .3rem; border-bottom: 1px solid #d0d7de; }
     pre { background: #f6f8fa; padding: .8rem; border-radius: 6px; overflow: auto; font-size: .8rem; }
     small { color: #616e7c; }
   </style>
@@ -24,18 +29,53 @@
 
   <fieldset>
     <legend>1. Promoción</legend>
+    <label for="name">Nombre</label>
+    <input id="name" value="Demo" maxlength="120" />
+    <div class="row">
+      <div>
+        <label for="slots">Cupos</label>
+        <input id="slots" type="number" min="1" max="100000" value="3" />
+      </div>
+      <div>
+        <label for="duration">Duración</label>
+        <input id="duration" type="number" min="1" value="30" />
+      </div>
+      <div>
+        <label for="unit">Unidad</label>
+        <select id="unit">
+          <option value="1">segundos</option>
+          <option value="60" selected>minutos</option>
+          <option value="3600">horas</option>
+        </select>
+      </div>
+    </div>
+    <button id="create">Crear promoción</button>
     <label for="promo">Id de la promoción</label>
-    <input id="promo" placeholder="uuid de la promoción" />
-    <button id="demo">Crear promoción de prueba (3 cupos, 30 min)</button>
+    <input id="promo" placeholder="se llena al crear, o pega uno existente" />
+    <div id="clock"></div>
   </fieldset>
 
   <fieldset>
     <legend>2. Reclamar</legend>
-    <label for="user">Tu user_id</label>
-    <input id="user" placeholder="u-123" />
+    <div class="row">
+      <div>
+        <label for="user">user_id del cliente</label>
+        <input id="user" maxlength="100" />
+      </div>
+      <button id="generate">Generar ID</button>
+    </div>
     <button id="claim">Reclamar cupo</button>
     <div id="state" class="status"></div>
     <div id="detail"></div>
+    <small id="note"></small>
+  </fieldset>
+
+  <fieldset>
+    <legend>Reclamos de esta prueba</legend>
+    <table>
+      <thead><tr><th>user_id</th><th>Estado</th></tr></thead>
+      <tbody id="claims"></tbody>
+    </table>
   </fieldset>
 
   <fieldset>
@@ -45,51 +85,104 @@
 
   <script>
     const $ = (id) => document.getElementById(id);
-    $('user').value = 'u-' + Math.floor(Math.random() * 100000);
-    let source;
+    const isFinal = (c) => c.status === 'CONFIRMED' || c.status === 'FAILED';
+    const claims = new Map(); // id del reclamo -> reclamo
+    let source, currentId, endsAt;
 
-    $('demo').onclick = async () => {
-      $('demo').disabled = true; // evita crear varias promociones con clics repetidos
+    const newUserId = () => 'u-' + Math.random().toString(36).slice(2, 8);
+    $('user').value = newUserId();
+    $('generate').onclick = () => { $('user').value = newUserId(); };
+
+    async function api(path, body) {
       try {
-        const res = await fetch('/promotions', {
+        const res = await fetch(path, body && {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: 'Demo', totalSlots: 3, endsAt: new Date(Date.now() + 30 * 60e3).toISOString() }),
+          body: JSON.stringify(body),
         });
-        const body = await res.json();
-        if (!res.ok) return showError(body);
-        $('promo').value = body.id;
-        if (source) source.close();
-        $('state').textContent = '';
-        $('detail').textContent = 'Promoción creada. Ya puedes reclamar.';
+        return { ok: res.ok, status: res.status, body: await res.json() };
       } catch {
-        showError({ error: 'SIN_CONEXION', message: 'No se pudo conectar con la API' });
-      } finally {
-        $('demo').disabled = false;
+        return { ok: false, status: 0, body: { error: 'SIN_CONEXION', message: 'No se pudo conectar con la API' } };
       }
+    }
+
+    function reset() {
+      source?.close();
+      currentId = endsAt = null;
+      claims.clear();
+      renderClaims();
+      for (const id of ['state', 'detail', 'note', 'clock']) $(id).textContent = '';
+      $('report').textContent = 'Elige una promoción';
+    }
+
+    $('promo').onchange = () => { reset(); refreshReport(); };
+
+    $('create').onclick = async () => {
+      const seconds = Number($('duration').value) * Number($('unit').value);
+      if (!(seconds > 0 && seconds <= 31536000)) {
+        return showError({ error: 'DURACIÓN_NO_VÁLIDA', message: 'La duración debe ser mayor que 0 y de un año como máximo' });
+      }
+      $('create').disabled = true; // evita crear varias promociones con clics repetidos
+      const r = await api('/promotions', {
+        name: $('name').value.trim() || 'Demo',
+        totalSlots: Number($('slots').value),
+        endsAt: new Date(Date.now() + seconds * 1000).toISOString(),
+      });
+      $('create').disabled = false;
+      if (!r.ok) return showError(r.body);
+      reset();
+      $('promo').value = r.body.id;
+      $('detail').textContent = 'Promoción creada. Ya puedes reclamar.';
+      refreshReport();
     };
 
     $('claim').onclick = async () => {
-      const res = await fetch(`/promotions/${$('promo').value}/claims`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: $('user').value }),
-      });
-      const body = await res.json();
-      // Errores con el schema Error del contrato: { error, message, details? }
-      if (!res.ok) { showError(body); return; }
-      show(body);
-      if (source) source.close();
-      source = new EventSource(`/claims/${body.id}/events`);
-      source.onmessage = (e) => show(JSON.parse(e.data));
-      source.onerror = () => source.close();
+      const promo = $('promo').value.trim();
+      const userId = $('user').value.trim();
+      if (!promo) return showError({ error: 'FALTA_PROMOCIÓN', message: 'Primero crea una promoción o pega su id' });
+      if (!userId) return showError({ error: 'FALTA_USER_ID', message: 'Pulsa «Generar ID» o escribe uno' });
+
+      const r = await api(`/promotions/${encodeURIComponent(promo)}/claims`, { userId });
+      if (!r.ok) return showError(r.body);
+      currentId = r.body.id;
+      update(r.body);
+      $('note').textContent = r.status === 200 ? 'Este user_id ya había reclamado: se devuelve el mismo reclamo.' : '';
+
+      source?.close();
+      const events = new EventSource(`/claims/${r.body.id}/events`);
+      events.onmessage = (e) => update(JSON.parse(e.data));
+      events.onerror = () => events.close();
+      source = events;
     };
+
+    function update(c) {
+      const previous = claims.get(c.id);
+      if (previous && isFinal(previous) && !isFinal(c)) return; // respuesta atrasada
+      claims.set(c.id, c);
+      renderClaims();
+      if (c.id === currentId) show(c);
+    }
+
+    function renderClaims() {
+      $('claims').replaceChildren(...[...claims.values()].reverse().map((c) => {
+        const row = document.createElement('tr');
+        const user = row.insertCell();
+        const status = row.insertCell();
+        user.textContent = c.userId;
+        status.textContent = c.status
+          + (c.waitlistPosition ? ` (posición ${c.waitlistPosition})` : '')
+          + (c.reassigned ? ' · desde la lista de espera' : '');
+        status.className = c.status;
+        return row;
+      }));
+    }
 
     function showError(e) {
       $('state').textContent = e.error;
       $('state').className = 'status ERROR';
       const details = (e.details || []).map((d) => `${d.path}: ${d.message}`).join('; ');
       $('detail').textContent = e.message + (details ? ` (${details})` : '');
+      $('note').textContent = '';
     }
 
     function show(c) {
@@ -99,17 +192,33 @@
         PENDING: 'Tienes un cupo reservado. Lo estamos confirmando.',
         WAITING: `Estás en lista de espera (posición ${c.waitlistPosition}). Si se libera un cupo, es tuyo sin volver a reclamar.`,
         CONFIRMED: '¡Listo! Tu cupo está confirmado.',
-        FAILED: (c.failureReason === 'PROMOTION_EXPIRED' ? 'La promoción terminó mientras esperabas.' : 'El proveedor rechazó tu cupo. Es definitivo para este user_id: usa otro para volver a probar.'),
+        FAILED: (c.failureReason === 'PROMOTION_EXPIRED' ? 'La promoción terminó mientras esperabas.' : 'El proveedor rechazó tu cupo. Es definitivo para este user_id: genera otro para volver a probar.'),
       };
       $('detail').textContent = texts[c.status] + (c.reassigned ? ' (Te llegó desde la lista de espera.)' : '');
     }
 
-    setInterval(async () => {
-      const id = $('promo').value;
+    async function refreshReport() {
+      const id = $('promo').value.trim();
       if (!id) return;
-      const res = await fetch(`/promotions/${id}/report`);
-      $('report').textContent = res.ok ? JSON.stringify(await res.json(), null, 2) : 'Promoción no encontrada';
+      const r = await api(`/promotions/${encodeURIComponent(id)}/report`);
+      if (id !== $('promo').value.trim()) return;
+      endsAt = r.ok ? new Date(r.body.promotion.endsAt) : null;
+      $('report').textContent = r.ok ? JSON.stringify(r.body, null, 2) : r.body.message;
+    }
+
+    setInterval(() => {
+      refreshReport();
+      for (const c of claims.values()) {
+        if (!isFinal(c)) api(`/claims/${c.id}`).then((r) => { if (r.ok && claims.has(c.id)) update(r.body); });
+      }
     }, 2000);
+
+    setInterval(() => {
+      if (!endsAt) return;
+      const left = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+      const time = [left / 3600, (left % 3600) / 60, left % 60].map((n) => String(Math.floor(n)).padStart(2, '0')).join(':');
+      $('clock').textContent = left ? `Tiempo restante: ${time}` : 'La promoción terminó. Crea otra para seguir probando.';
+    }, 1000);
   </script>
 </body>
 </html>
