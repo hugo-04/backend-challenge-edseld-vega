@@ -27,50 +27,32 @@ services:
       timeout: 3s
       retries: 30
 
-  # API: recibe reclamos.
+  # Un solo proceso: recibe reclamos y confirma en segundo plano.
   api:
     build: .
     image: cupos-backend:local
     environment:
-      APP_ROLE: api
+      APP_ROLE: all
       PORT: "3000"
       DATABASE_URL: postgres://cupos@postgres:5432/cupos
       RUN_MIGRATIONS: "true"
       DB_POOL_SIZE: "40"
+      PROVIDER_URL: http://provider:9000
+      # El proveedor da 429 sobre ~20 llamadas simultáneas en total.
+      PROVIDER_MAX_CONCURRENCY: ${PROVIDER_MAX_CONCURRENCY:-20}
+      QUARANTINE_SECONDS: ${QUARANTINE_SECONDS:-600}
     ports:
       - "3000:3000"
     depends_on:
       postgres:
         condition: service_healthy
+      provider:
+        condition: service_started
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 3s
       timeout: 3s
       retries: 30
-
-  # Worker: confirma, cuarentena y vigencia.
-  worker:
-    build: .
-    image: cupos-backend:local
-    environment:
-      APP_ROLE: worker
-      PORT: "3000"
-      DATABASE_URL: postgres://cupos@postgres:5432/cupos
-      RUN_MIGRATIONS: "false"
-      PROVIDER_URL: http://provider:9000
-      # El proveedor da 429 sobre ~20 llamadas en total: con N workers usa 20/N.
-      PROVIDER_MAX_CONCURRENCY: ${PROVIDER_MAX_CONCURRENCY:-20}
-      QUARANTINE_SECONDS: ${QUARANTINE_SECONDS:-600}
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 5s
-      timeout: 3s
-      retries: 30
-    depends_on:
-      api:
-        condition: service_healthy
-      provider:
-        condition: service_started
 
 volumes:
   pgdata:
