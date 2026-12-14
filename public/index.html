@@ -22,6 +22,7 @@
     th, td { text-align: left; padding: .3rem; border-bottom: 1px solid #d0d7de; }
     pre { background: #f6f8fa; padding: .8rem; border-radius: 6px; overflow: auto; font-size: .8rem; }
     small { color: #616e7c; }
+    small.warn { color: #b7791f; }
   </style>
 </head>
 <body>
@@ -51,6 +52,7 @@
         </select>
       </div>
     </div>
+    <small id="hint"></small><br />
     <button id="create">Crear promoción</button>
     <label for="promo">Id de la promoción</label>
     <input id="promo" placeholder="se llena al crear, o pega uno existente" />
@@ -113,6 +115,17 @@
       for (const id of ['state', 'detail', 'note', 'clock']) $(id).textContent = '';
       $('report').textContent = 'Elige una promoción';
     }
+
+    // Aviso, no bloqueo: el reto no exige una duración mínima.
+    function showHint() {
+      const short = Number($('duration').value) * Number($('unit').value) <= 600;
+      $('hint').className = short ? 'warn' : '';
+      $('hint').textContent = short
+        ? 'Aviso: con 10 minutos o menos, un cupo rechazado no se reasigna, porque su cuarentena (10 min por defecto) termina después que la promoción.'
+        : 'Un cupo rechazado pasa en cuarentena 10 min (por defecto) y solo se reasigna si la promoción sigue vigente.';
+    }
+    $('duration').oninput = $('unit').onchange = showHint;
+    showHint();
 
     $('promo').onchange = () => { reset(); refreshReport(); };
 
