@@ -52,7 +52,7 @@
         </select>
       </div>
     </div>
-    <small id="hint"></small><br />
+    <small id="hint">Para reasignar cupos rechazados, la promoción debe durar más de 10 minutos.</small><br />
     <button id="create">Crear promoción</button>
     <label for="promo">Id de la promoción</label>
     <input id="promo" placeholder="se llena al crear, o pega uno existente" />
@@ -120,9 +120,6 @@
     function showHint() {
       const short = Number($('duration').value) * Number($('unit').value) <= 600;
       $('hint').className = short ? 'warn' : '';
-      $('hint').textContent = short
-        ? 'Aviso: con 10 minutos o menos, un cupo rechazado no se reasigna, porque su cuarentena (10 min por defecto) termina después que la promoción.'
-        : 'Un cupo rechazado pasa en cuarentena 10 min (por defecto) y solo se reasigna si la promoción sigue vigente.';
     }
     $('duration').oninput = $('unit').onchange = showHint;
     showHint();
