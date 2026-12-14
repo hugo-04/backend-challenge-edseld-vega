@@ -164,30 +164,42 @@ servidor, y cambiar Postgres o el proveedor no toca ningún caso de uso.
 
 ### SOLID
 
-| Principio | Dónde se aplica |
-|---|---|
-| **S**: responsabilidad única | Un caso de uso por clase. Los controladores solo traducen HTTP ⇄ caso de uso. El cliente HTTP del proveedor solo traduce HTTP ⇄ resultado; la resiliencia está en otro objeto. |
-| **O**: abierto/cerrado | Cada respuesta del proveedor tiene su handler (`ConfirmedHandler`, `RejectedHandler`, `RetryHandler`), así que un resultado nuevo es un handler nuevo. Los errores de dominio se mapean a HTTP por clase base (`domain-error-status.registry.ts`): un error nuevo que extienda `EntityNotFoundError` ya responde 404. |
-| **L**: sustitución de Liskov | Cualquier implementación de un puerto se puede usar en su lugar: `PostgresClaimRepository` o un fake en memoria; `ResilientConfirmationProvider` o el `FakeProvider` de las pruebas. |
-| **I**: segregación de interfaces | Puertos chicos y por uso: `PromotionRepository` (escritura) separado de `PromotionReportReader` (lectura del reporte); `ClaimRepository` (persona) separado de `ConfirmationQueue` (worker) y `SlotLifecycleRepository` (mantenimiento). |
-| **D**: inversión de dependencias | Los casos de uso dependen de puertos abstractos; `bootstrap/use-cases.module.ts` les inyecta los adaptadores concretos. |
+Cada principio con el archivo donde se puede comprobar.
+
+**S — Responsabilidad única.** Cada clase tiene un solo motivo para cambiar.
+- Un caso de uso por clase: [`ClaimSlotUseCase`](src/application/use-cases/claims/claim-slot.use-case.ts) reserva, [`ConfirmClaimUseCase`](src/application/use-cases/confirmation/confirm-claim.use-case.ts) confirma.
+- [`HttpConfirmationProvider`](src/infrastructure/provider/http-confirmation-provider.ts) solo traduce HTTP; los reintentos y el breaker están en [`ResilientConfirmationProvider`](src/infrastructure/provider/resilient-confirmation-provider.ts).
+
+**O — Abierto/cerrado.** Se extiende agregando código, sin reescribir la lógica que ya existe.
+- [`ConfirmClaimUseCase`](src/application/use-cases/confirmation/confirm-claim.use-case.ts) no tiene `if` por cada resultado: busca el handler en un mapa. Los handlers están en [`outcome-handlers.ts`](src/application/use-cases/confirmation/outcome-handlers.ts) y se registran en [`use-cases.module.ts`](src/bootstrap/use-cases.module.ts).
+- [`domain-error-status.registry.ts`](src/presentation/http/filters/domain-error-status.registry.ts) asigna el código HTTP por clase base: un error nuevo que extienda `EntityNotFoundError` responde 404 sin tocar el filtro.
+
+**L — Sustitución de Liskov.** Quien usa un puerto no distingue qué implementación recibe.
+- Las pruebas reemplazan los adaptadores de Postgres y del proveedor por los de [`fakes.ts`](test/unit/application/fakes.ts), sin cambiar los casos de uso.
+- El contrato de [`ConfirmationProvider`](src/application/ports/confirmation-provider.ts) incluye el comportamiento: `confirm` nunca lanza, toda falla es un `ProviderOutcome`.
+
+**I — Segregación de interfaces.** Puertos pequeños, separados según quién los usa.
+- [`ClaimRepository`](src/application/ports/claim.repository.ts) (la persona), [`ConfirmationQueue`](src/application/ports/confirmation-queue.ts) (el worker) y [`SlotLifecycleRepository`](src/application/ports/slot-lifecycle.repository.ts) (el mantenimiento).
+- [`promotion.repository.ts`](src/application/ports/promotion.repository.ts) separa `PromotionRepository` (promociones) de `PromotionReportReader` (reporte).
+
+**D — Inversión de dependencias.** El núcleo define lo que necesita y la infraestructura lo implementa.
+- `src/domain` y `src/application` no importan NestJS, TypeORM ni cockatiel.
+- Los casos de uso reciben puertos abstractos; [`use-cases.module.ts`](src/bootstrap/use-cases.module.ts) y los módulos de infraestructura deciden la implementación.
 
 ### Patrones de diseño
 
-| Patrón | Dónde | Para qué |
+| Patrón | Dónde verlo | Qué resuelve |
 |---|---|---|
-| Puertos y adaptadores (hexagonal) | `application/ports` ⇄ `infrastructure/*`, `presentation/*` | Aislar el núcleo de la tecnología |
-| Repository | `infrastructure/persistence/repositories` | Persistencia detrás de una abstracción |
-| Data Mapper / Mapper (estilo MapStruct) | `PersistenceMapper`, `HttpMapper` con `@automapper` | Separar modelo ORM, dominio y DTO del contrato |
-| Adapter | `HttpConfirmationProvider` | Traducir el HTTP del proveedor a un resultado del dominio |
-| Decorator | `ResilientConfirmationProvider` | Agregar bulkhead, circuit breaker y timeout sin tocar el cliente HTTP |
-| Circuit Breaker, Bulkhead, Timeout | cockatiel, dentro del decorador | Resiliencia ante el proveedor |
-| Strategy | `OutcomeHandler` (por resultado) y `RetryPolicy` (backoff) | Comportamiento intercambiable |
-| Factory | `Promotion.create` / `Promotion.restore`, `useFactory` en `bootstrap` | Crear objetos válidos y armar el grafo de dependencias |
-| Value Object | `PromotionWindow` | Ventana de vigencia inmutable y siempre válida |
-| Composition Root | `src/bootstrap` | Un solo lugar que conoce todas las capas |
-| Transactional queue (tabla como cola) + lease | `PostgresConfirmationQueue` | Cola durable sin escritura doble; trabajo retomable si un proceso muere |
-| CQRS ligero | `PromotionReportReader` | El reporte se lee con una consulta de conteo, separada del modelo de escritura |
+| Puertos y adaptadores | [`ports/`](src/application/ports) y [`infrastructure/`](src/infrastructure) | El núcleo no depende de la base de datos, HTTP ni el framework |
+| Repository | [`repositories/`](src/infrastructure/persistence/repositories) | La persistencia queda detrás de un puerto |
+| Data Mapper | [`persistence.mapper.ts`](src/infrastructure/persistence/mapping/persistence.mapper.ts), [`http.mapper.ts`](src/presentation/http/mappers/http.mapper.ts) | Separa modelo ORM, dominio y DTO del contrato |
+| Adapter | [`http-confirmation-provider.ts`](src/infrastructure/provider/http-confirmation-provider.ts) | Convierte las respuestas HTTP del proveedor en un `ProviderOutcome` |
+| Decorator (por composición) | [`resilient-confirmation-provider.ts`](src/infrastructure/provider/resilient-confirmation-provider.ts) | Envuelve al cliente HTTP y le agrega bulkhead, circuit breaker y timeout. No es un Decorator estricto: solo el envoltorio implementa el puerto completo |
+| Strategy | [`outcome-handlers.ts`](src/application/use-cases/confirmation/outcome-handlers.ts), [`retry-policy.ts`](src/application/policies/retry-policy.ts) | Un comportamiento por resultado; el backoff se puede cambiar |
+| Factory Method | [`promotion.ts`](src/domain/promotion/promotion.ts) (`create`, `restore`) | `create` valida las reglas; `restore` reconstruye lo ya guardado |
+| Value Object | [`promotion-window.ts`](src/domain/promotion/promotion-window.ts) | La vigencia es inmutable y no puede crearse inválida |
+| Composition Root | [`bootstrap/`](src/bootstrap) | Arma los casos de uso con `useFactory` |
+| Tabla como cola con arriendo | [`postgres-confirmation.queue.ts`](src/infrastructure/persistence/repositories/postgres-confirmation.queue.ts) | Cola durable: si un proceso muere, otro retoma el trabajo |
 
 ### Persistencia: ORM + SQL nativo
 
